@@ -22,7 +22,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File,Form
 from fastapi.responses import FileResponse
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -231,6 +231,37 @@ async def _cleanup_deleted_evidence_file(
             if attempt < 3:
                 await asyncio.sleep(0.05 * attempt)
     return True, False
+
+
+async def _reject_deleted_report_operation(
+    *,
+    session: AsyncSession,
+    officer_id: UUID,
+    report_type: str,
+    report_id: UUID | None = None,
+    client_operation_id: str | None = None,
+) -> None:
+    identifiers = []
+    if report_id is not None:
+        identifiers.append(FieldReportDeletionTombstone.report_id == report_id)
+    if client_operation_id:
+        identifiers.append(
+            FieldReportDeletionTombstone.client_operation_id == client_operation_id
+        )
+    if not identifiers:
+        return
+    result = await session.execute(
+        select(FieldReportDeletionTombstone.id).where(
+            FieldReportDeletionTombstone.officer_id == officer_id,
+            FieldReportDeletionTombstone.report_type == report_type,
+            or_(*identifiers),
+        ).limit(1)
+    )
+    if result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This report was deleted and cannot be restored by a stale operation.",
+        )
 
 
 
@@ -1420,6 +1451,12 @@ async def save_patrol_report_draft(
                 value = [sighting.model_dump(mode="json") for sighting in value]
             setattr(report, field_name, value)
 
+    await _reject_deleted_report_operation(
+        session=session,
+        officer_id=user.id,
+        report_type="PATROL",
+        client_operation_id=payload.client_operation_id,
+    )
     if payload.client_operation_id:
         existing = await session.execute(
             select(FieldPatrolReport).where(
@@ -1561,6 +1598,12 @@ async def save_incident_report_draft(
         ):
             setattr(report, field_name, getattr(payload, field_name))
 
+    await _reject_deleted_report_operation(
+        session=session,
+        officer_id=user.id,
+        report_type="INCIDENT",
+        client_operation_id=payload.client_operation_id,
+    )
     if payload.client_operation_id:
         existing = await session.execute(
             select(IncidentReport).where(
@@ -1707,6 +1750,12 @@ async def save_offence_seizure_report_draft(
         ):
             setattr(report, field_name, getattr(fields, field_name))
 
+    await _reject_deleted_report_operation(
+        session=session,
+        officer_id=user.id,
+        report_type="OFFENCE_SEIZURE",
+        client_operation_id=payload.client_operation_id,
+    )
     if payload.client_operation_id:
         existing = await session.execute(
             select(OffenceSeizureReport).where(
@@ -1808,8 +1857,37 @@ async def save_offence_seizure_report_draft(
 
 
 
-@router.get(
+@router.get("/forms/offence-seizure")
+async def list_offence_seizure_reports(
+    user: User = Depends(require_field_officer),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, object]:
+    result = await session.execute(
+        select(OffenceSeizureReport)
+        .where(OffenceSeizureReport.officer_id == user.id)
+        .order_by(OffenceSeizureReport.created_at.desc())
+    )
+    reports = result.scalars().all()
+    return {
+        "success": True,
+        "reports": [
+            {
+                "report_id": str(report.id),
+                "status": report.status,
+                "offence_date": report.offence_date,
+                "offence_type": report.offence_type,
+                "beat": report.beat,
+                "location": report.location,
+                "updated_at": report.updated_at.isoformat() if report.updated_at else None,
+                "submitted_at": report.submitted_at.isoformat() if report.submitted_at else None,
+            }
+            for report in reports
+        ],
+        "total": len(reports),
+    }
 
+
+@router.get(
     "/forms/incident",
 
     response_model=IncidentReportListResponse,
@@ -2001,6 +2079,13 @@ async def update_incident_report_draft(
 
 
     if not report:
+        await _reject_deleted_report_operation(
+            session=session,
+            officer_id=user.id,
+            report_type="INCIDENT",
+            report_id=incident_id,
+            client_operation_id=payload.client_operation_id,
+        )
         if payload.client_operation_id:
             result = await session.execute(
                 select(IncidentReport).where(
@@ -2684,90 +2769,154 @@ async def submit_offence_seizure_report(
 
 
 @router.delete("/forms/incident/{incident_id}")
-
 async def delete_incident_report(
-
     incident_id: UUID,
-
+    settings: SettingsDep,
     user: User = Depends(require_field_officer),
-
     session: AsyncSession = Depends(get_db_session),
-
 ):
+    return await _delete_field_report(
+        IncidentReport, "INCIDENT", incident_id, settings, user, session
+    )
 
-    report = await session.get(IncidentReport, incident_id)
 
-
-
-    if not report:
-
+async def _delete_field_report(
+    report_model,
+    report_type: str,
+    report_id: UUID,
+    settings: Settings,
+    user: User,
+    session: AsyncSession,
+) -> dict[str, object]:
+    officer_id = user.id
+    result = await session.execute(
+        select(report_model).where(report_model.id == report_id)
+    )
+    report = result.scalar_one_or_none()
+    if report is None:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    if report.officer_id != officer_id:
         raise HTTPException(
-
-            status_code=404,
-
-            detail="Incident report not found",
-
-        )
-
-
-
-    # Officer can delete only their own report
-
-    if report.officer_id != user.id:
-
-        raise HTTPException(
-
             status_code=403,
-
-            detail="You are not allowed to delete this incident report",
-
+            detail="You are not allowed to delete this report.",
         )
-
-
-
-    # Only drafts can be deleted
-
-    if report.status != "DRAFT":
-
+    if report.status not in {"DRAFT", "SUBMITTED"}:
         raise HTTPException(
-
             status_code=400,
-
-            detail="Only draft incident reports can be deleted",
-
+            detail="This report status does not allow deletion.",
         )
 
-
+    evidence_result = await session.execute(
+        select(Evidence).where(
+            Evidence.report_type == report_type,
+            Evidence.report_id == report_id,
+            Evidence.officer_id == officer_id,
+        )
+    )
+    evidence_rows = list(evidence_result.scalars().all())
+    evidence_files: list[tuple[UUID, str, Path | None]] = []
+    for item in evidence_rows:
+        try:
+            path = _resolve_evidence_path(item.storage_key, settings)
+        except HTTPException:
+            logger.exception(
+                "Evidence path could not be resolved during report deletion: "
+                "evidence_id=%s storage_key=%s",
+                item.id,
+                item.storage_key,
+            )
+            path = None
+        evidence_files.append((item.id, item.storage_key, path))
 
     try:
-
-        await session.delete(report)
-
-        await session.commit()
-
-    except Exception:
-
-        await session.rollback()
-
-        raise HTTPException(
-
-            status_code=500,
-
-            detail="Unable to delete incident report",
-
+        session.add(
+            FieldReportDeletionTombstone(
+                officer_id=officer_id,
+                report_type=report_type,
+                report_id=report_id,
+                client_operation_id=getattr(report, "client_operation_id", None),
+            )
         )
+        await session.delete(report)
+        for evidence in evidence_rows:
+            await session.delete(evidence)
+        await session.commit()
+    except Exception as exc:
+        await session.rollback()
+        logger.exception(
+            "Failed to delete %s report %s for officer %s",
+            report_type,
+            report_id,
+            officer_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to delete report.",
+        ) from exc
 
+    cleanup_pending = 0
+    retained_files = 0
+    for evidence_id, storage_key, storage_path in evidence_files:
+        if storage_path is None:
+            cleanup_pending += 1
+            continue
+        pending, retained = await _cleanup_deleted_evidence_file(
+            evidence_id=evidence_id,
+            storage_key=storage_key,
+            storage_path=storage_path,
+            settings=settings,
+            session=session,
+        )
+        cleanup_pending += int(pending)
+        retained_files += int(retained)
 
-
-    return {
-
+    response: dict[str, object] = {
         "success": True,
-
-        "incident_id": str(incident_id),
-
-        "message": "Incident report draft deleted successfully.",
-
+        "report_id": str(report_id),
+        "message": "Report deleted successfully.",
+        "physical_file_cleanup_pending": cleanup_pending > 0,
+        "files_retained_as_shared": retained_files,
     }
+    if report_type == "INCIDENT":
+        response["incident_id"] = str(report_id)
+        response["message"] = "Incident report deleted successfully."
+    return response
+
+
+@router.delete("/forms/patrol/{report_id}")
+async def delete_patrol_report(
+    report_id: UUID,
+    settings: SettingsDep,
+    user: User = Depends(require_field_officer),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await _delete_field_report(
+        FieldPatrolReport, "PATROL", report_id, settings, user, session
+    )
+
+
+@router.delete("/forms/daily-diary/{diary_id}")
+async def delete_daily_diary(
+    diary_id: UUID,
+    settings: SettingsDep,
+    user: User = Depends(require_field_officer),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await _delete_field_report(
+        DailyDiary, "DAILY_DIARY", diary_id, settings, user, session
+    )
+
+
+@router.delete("/forms/offence-seizure/{report_id}")
+async def delete_offence_seizure_report(
+    report_id: UUID,
+    settings: SettingsDep,
+    user: User = Depends(require_field_officer),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await _delete_field_report(
+        OffenceSeizureReport, "OFFENCE_SEIZURE", report_id, settings, user, session
+    )
 
 
 
@@ -4319,15 +4468,13 @@ async def submit_patrol_report(
 
 
 
-    if report.status != "DRAFT":
-
+    
+    if report.status not in {"DRAFT", "SUBMITTED"}:
         raise HTTPException(
-
-            status_code=status.HTTP_409_CONFLICT,
-
-            detail="Only draft patrol reports can be submitted.",
-
+            status_code=400,
+            detail="This report cannot be deleted in its current status.",
         )
+
 
 
 
@@ -4485,6 +4632,12 @@ async def save_daily_diary_draft(
         diary.additional_remarks = payload.additional_remarks
         diary.source_text = payload.source_text
 
+    await _reject_deleted_report_operation(
+        session=session,
+        officer_id=user.id,
+        report_type="DAILY_DIARY",
+        client_operation_id=payload.client_operation_id,
+    )
     if payload.client_operation_id:
         existing = await session.execute(
             select(DailyDiary).where(

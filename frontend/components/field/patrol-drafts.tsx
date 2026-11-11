@@ -8,6 +8,7 @@ import {
   Loader2,
   MapPin,
   RefreshCw,
+  Trash2,
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -15,7 +16,14 @@ import { toast } from "sonner";
 
 import { apiRequest } from "@/lib/api";
 import { getStoredUser } from "@/lib/auth";
-import { getOfflineFieldFormRecords } from "@/lib/offline-field-forms";
+import {
+  enqueueOfflineFieldReportDeletion,
+  getOfflineFieldFormDeletedServerIds,
+  getOfflineFormRecord,
+  getOfflineFieldFormRecords,
+  syncOfflineFieldFormQueue,
+  type OfflineFieldRecord,
+} from "@/lib/offline-field-forms";
 import type { WildlifeSighting } from "@/lib/patrol-wildlife";
 
 type PatrolReport = {
@@ -61,6 +69,7 @@ type PatrolReportsResponse = {
 type Props = {
   onOpenDraft?: (draft: PatrolReport) => void;
   onViewSubmitted?: (report: PatrolReport) => void;
+  onDeleteReport?: (report: PatrolReport) => void;
   refreshKey?: number;
 };
 
@@ -68,10 +77,12 @@ type Props = {
 export function PatrolDrafts({
   onOpenDraft,
   onViewSubmitted,
+  onDeleteReport,
   refreshKey = 0,
 }: Props) {
   const [reports, setReports] = useState<PatrolReport[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const loadReports = useCallback(async () => {
     setIsLoading(true);
@@ -81,6 +92,9 @@ export function PatrolDrafts({
       const localRecords = owner?.role === "FIELD_OFFICER"
         ? await getOfflineFieldFormRecords(owner.id, "PATROL_REPORT")
         : [];
+      const deletedIds = owner?.role === "FIELD_OFFICER"
+        ? await getOfflineFieldFormDeletedServerIds(owner.id, "PATROL_REPORT")
+        : new Set<string>();
       let serverReports: PatrolReport[] = [];
       let serverError: unknown;
       try {
@@ -98,7 +112,7 @@ export function PatrolDrafts({
           .map((record) => [record.serverId!, record]),
       );
       const reportsById = new Map<string, PatrolReport>();
-      for (const report of serverReports) {
+      for (const report of serverReports.filter((item) => !deletedIds.has(item.report_id))) {
         const local = localByServerId.get(report.report_id);
         reportsById.set(report.report_id, local
           ? {
@@ -114,6 +128,8 @@ export function PatrolDrafts({
           : report);
       }
       for (const local of localRecords) {
+        // A deletion tombstone always wins over a stale local/server snapshot.
+        if (local.serverId && deletedIds.has(local.serverId)) continue;
         if (local.serverId && reportsById.has(local.serverId)) continue;
         const payload = local.payload;
         reportsById.set(local.serverId ?? `local:${local.localId}`, {
@@ -156,6 +172,91 @@ export function PatrolDrafts({
       setIsLoading(false);
     }
   }, []);
+
+  const handleDelete = async (report: PatrolReport) => {
+    const isSubmitted = report.status === "SUBMITTED";
+    const confirmed = window.confirm(
+      isSubmitted
+        ? `Patrol Report ${report.report_id} has already been submitted. Permanently delete this submitted report and its associated evidence? This action cannot be undone.`
+        : `Permanently delete draft Patrol Report ${report.report_id} and its associated evidence?`,
+    );
+    if (!confirmed) return;
+    if (deletingId) return;
+    const owner = getStoredUser();
+    if (owner?.role !== "FIELD_OFFICER") {
+      toast.error("Sign in as a field officer to delete this report.");
+      return;
+    }
+    setDeletingId(report.report_id);
+    try {
+      const localId = report.local_record_id ?? report.report_id;
+      const existing = await getOfflineFormRecord(owner.id, "PATROL_REPORT", localId);
+      const serverId = report.report_id.startsWith("local:")
+        ? null
+        : (existing?.serverId ?? report.report_id);
+      const record: OfflineFieldRecord = existing ?? {
+        ownerId: owner.id,
+        module: "PATROL_REPORT",
+        localId,
+        serverId: report.report_id.startsWith("local:")
+          ? null
+          : report.local_record_id
+            ? report.report_id !== report.local_record_id
+              ? report.report_id
+              : null
+            : report.report_id,
+        payload: {
+          patrol_date: report.patrol_date,
+          beat: report.beat,
+          range_name: report.range_name,
+          division: report.division,
+          start_time: report.start_time,
+          end_time: report.end_time,
+          location: report.location,
+          team_members: report.team_members,
+          purpose: report.purpose,
+          observations: report.observations,
+          wildlife_sighting: report.wildlife_sighting,
+          wildlife_sightings: report.wildlife_sightings,
+          illegal_activity: report.illegal_activity,
+          action_taken: report.action_taken,
+          incident_details: report.incident_details,
+          additional_remarks: report.additional_remarks,
+          source_text: report.source_text,
+          ai_confidence: report.ai_confidence,
+        },
+        status: report.status === "SUBMITTED" ? "SUBMITTED" : "DRAFT",
+        syncError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      await enqueueOfflineFieldReportDeletion(owner.id, "PATROL_REPORT", record);
+      setReports((current) => current.filter((item) => item.report_id !== report.report_id));
+      onDeleteReport?.(report);
+      if (navigator.onLine) {
+        const result = await syncOfflineFieldFormQueue(owner.id, "PATROL_REPORT");
+        if (result === "synced") {
+          toast.success("Patrol Report deletion synchronized successfully.");
+          await loadReports();
+        } else if (result === "failed" || result === "auth_required") {
+          toast.warning(
+            "Report hidden from this device. Server deletion is still pending and will retry when synchronization is available.",
+          );
+        } else {
+          toast.success(
+            "Report removed from this device. Server deletion will complete when synchronization is available.",
+          );
+        }
+      } else {
+        toast.success(
+          "Report removed from this device. Server deletion is queued and will sync when you're back online.",
+        );
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to delete Patrol Report.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
  useEffect(() => {
   void loadReports();
@@ -420,13 +521,13 @@ export function PatrolDrafts({
         </p>
 
         {/* Action */}
-        <div className="mt-4 border-t border-border pt-4">
+        <div className="mt-4 flex flex-col gap-2 border-t border-border pt-4 sm:flex-row">
           {submitted ? (
             <button
               type="button"
               onClick={() => onViewSubmitted?.(report)}
               disabled={!onViewSubmitted}
-              className="w-full rounded-xl border border-emerald-600 px-4 py-2.5 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-900/20"
+              className="flex-1 rounded-xl border border-emerald-600 px-4 py-2.5 text-sm font-medium text-emerald-700 transition hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-900/20"
             >
               View Submitted Report
             </button>
@@ -435,11 +536,20 @@ export function PatrolDrafts({
               type="button"
               onClick={() => onOpenDraft?.(report)}
               disabled={!onOpenDraft}
-              className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex-1 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Open / Edit
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => void handleDelete(report)}
+            disabled={deletingId !== null}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-300 px-4 py-2.5 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/30"
+          >
+            <Trash2 className="h-4 w-4" />
+            {deletingId === report.report_id ? "Deleting..." : "Delete"}
+          </button>
         </div>
       </article>
     );
@@ -545,7 +655,7 @@ export function PatrolDrafts({
                   </h3>
 
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Reports that have been submitted and are read-only.
+                    Submitted reports are read-only, but can be permanently deleted by their owner.
                   </p>
                 </div>
 

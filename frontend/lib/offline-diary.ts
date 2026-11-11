@@ -21,7 +21,7 @@ export type DiaryPayload = {
   source_text?: string | null;
 };
 
-export type DiaryOperationKind = "CREATE" | "UPDATE" | "SUBMIT";
+export type DiaryOperationKind = "CREATE" | "UPDATE" | "SUBMIT" | "DELETE";
 export type DiaryOperationStatus =
   | "PENDING"
   | "SYNCING"
@@ -43,7 +43,7 @@ type DiaryOperation = {
   id: string;
   localId: string;
   kind: DiaryOperationKind;
-  payload?: DiaryPayload & { client_operation_id?: string };
+  payload?: DiaryPayload & { client_operation_id?: string; serverId?: string | null };
   status: DiaryOperationStatus;
   createdAt: number;
   attempts: number;
@@ -152,6 +152,9 @@ export async function saveDiaryFormDraft(
 ): Promise<void> {
   const value: FormDraft = { ...draft, ownerId, updatedAt: new Date().toISOString() };
   await withStore(DRAFT_STORE, "readwrite", async ({ [DRAFT_STORE]: store }) => {
+    if (await requestResult(store.get([ownerId, `deleted:${draft.localId}`]))) {
+      throw new Error("This diary was deleted and its editor draft cannot be restored.");
+    }
     await requestResult(store.put(value));
   });
 }
@@ -179,7 +182,13 @@ export async function clearDiaryFormDraft(ownerId: string, key: string): Promise
 }
 
 export async function saveOfflineDiary(diary: OfflineDiary): Promise<void> {
-  await withStore(DIARY_STORE, "readwrite", async ({ [DIARY_STORE]: store }) => {
+  await withStore([DIARY_STORE, DRAFT_STORE], "readwrite", async (stores) => {
+    const store = stores[DIARY_STORE];
+    const deleted = await requestResult(stores[DRAFT_STORE].get([
+      diary.ownerId,
+      `deleted:${diary.localId}`,
+    ]));
+    if (deleted) return;
     await requestResult(store.put(diary));
   });
   notifyOfflineQueueChanged();
@@ -214,9 +223,13 @@ export async function enqueueDiaryOperation(
       ? `update:${diary.localId}`
       : makeId();
 
-  await withStore([DIARY_STORE, OPERATION_STORE], "readwrite", async (stores) => {
+  await withStore([DIARY_STORE, OPERATION_STORE, DRAFT_STORE], "readwrite", async (stores) => {
     const diaryStore = stores[DIARY_STORE];
     const operationStore = stores[OPERATION_STORE];
+    const draftStore = stores[DRAFT_STORE];
+    if (await requestResult(draftStore.get([ownerId, `deleted:${diary.localId}`]))) {
+      throw new Error("This diary has been deleted and cannot be queued for synchronization.");
+    }
     const key: IDBValidKey = [ownerId, id];
     const previous = (await requestResult(operationStore.get(key))) as DiaryOperation | undefined;
     const ownerOperations = (await requestResult(operationStore.getAll())) as DiaryOperation[];
@@ -234,7 +247,7 @@ export async function enqueueDiaryOperation(
       id,
       localId: diary.localId,
       kind,
-      payload: kind === "SUBMIT" ? undefined : {
+      payload: kind === "SUBMIT" || kind === "DELETE" ? undefined : {
         ...diary.payload,
         ...(kind === "CREATE" ? { client_operation_id: id } : {}),
       },
@@ -260,6 +273,92 @@ export async function enqueueDiaryOperation(
     await requestResult(diaryStore.put({ ...diary, syncError: null }));
   });
   notifyOfflineQueueChanged();
+}
+
+export async function enqueueDiaryDeletion(
+  ownerId: string,
+  diary: OfflineDiary,
+): Promise<void> {
+  if (diary.ownerId !== ownerId) {
+    throw new Error("Diary deletion must match the owning officer.");
+  }
+  const operationId = `delete:${diary.localId}`;
+  await withStore([DIARY_STORE, OPERATION_STORE, DRAFT_STORE], "readwrite", async (stores) => {
+    const diaries = stores[DIARY_STORE];
+    const operations = stores[OPERATION_STORE];
+    const drafts = stores[DRAFT_STORE];
+    const all = await requestResult(operations.getAll()) as DiaryOperation[];
+    const related = all.filter((item) =>
+      item?.ownerId === ownerId && item.localId === diary.localId,
+    );
+    const needsCreateRecovery = !diary.serverId && related.some(
+      (item) => item.kind === "CREATE" &&
+        (item.status === "SYNCING" || item.attempts > 0 ||
+          item.status === "FAILED" || item.status === "AUTH_REQUIRED"),
+    );
+    for (const operation of related) {
+      if (operation.id === operationId || operation.status === "SYNCING") continue;
+      if (needsCreateRecovery && operation.kind === "CREATE") {
+        await requestResult(operations.put({
+          ...operation,
+          status: "PENDING",
+          attempts: 0,
+          error: null,
+        }));
+        continue;
+      }
+      await requestResult(operations.delete([ownerId, operation.id]));
+    }
+    await requestResult(drafts.put({
+      ownerId,
+      key: `deleted:${diary.localId}`,
+      localId: diary.localId,
+      editingId: null,
+      form: { serverId: diary.serverId },
+      updatedAt: new Date().toISOString(),
+    } satisfies FormDraft));
+    if (diary.serverId || needsCreateRecovery) {
+      const previous = related.find((item) => item.id === operationId);
+      await requestResult(operations.put({
+        ownerId,
+        id: operationId,
+        localId: diary.localId,
+        kind: "DELETE",
+        payload: undefined,
+        status: "PENDING",
+        createdAt: previous?.createdAt ?? Math.max(
+          Date.now(),
+          ...related.map((item) => item.createdAt + 1),
+        ),
+        attempts: 0,
+        revision: (previous?.revision ?? 0) + 1,
+        error: null,
+      } satisfies DiaryOperation));
+    } else {
+      for (const operation of related) {
+        await requestResult(operations.delete([ownerId, operation.id]));
+      }
+    }
+    const storedDrafts = await requestResult(drafts.getAll()) as FormDraft[];
+    for (const draft of storedDrafts) {
+      if (draft?.ownerId === ownerId && draft.localId === diary.localId &&
+        draft.key !== `deleted:${diary.localId}`) {
+        await requestResult(drafts.delete([ownerId, draft.key]));
+      }
+    }
+    await requestResult(diaries.delete([ownerId, diary.localId]));
+  });
+  notifyOfflineQueueChanged();
+}
+
+export async function getDeletedDiaryServerIds(ownerId: string): Promise<Set<string>> {
+  return withStore(DRAFT_STORE, "readonly", async ({ [DRAFT_STORE]: store }) => {
+    const drafts = await requestResult(store.getAll()) as FormDraft[];
+    return new Set(drafts
+      .filter((draft) => draft?.ownerId === ownerId && draft.key.startsWith("deleted:"))
+      .map((draft) => draft.form.serverId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0));
+  });
 }
 
 export async function getPendingDiaryOperationCount(ownerId: string): Promise<number> {
@@ -314,7 +413,7 @@ async function listOperations(ownerId: string): Promise<DiaryOperation[]> {
     if (owned.some((operation) =>
       !operation.id ||
       !operation.localId ||
-      !["CREATE", "UPDATE", "SUBMIT"].includes(operation.kind) ||
+      !["CREATE", "UPDATE", "SUBMIT", "DELETE"].includes(operation.kind) ||
       !Number.isFinite(operation.createdAt) ||
       !Number.isFinite(operation.attempts) ||
       !Number.isFinite(operation.revision) ||
@@ -340,10 +439,15 @@ async function updateOperation(ownerId: string, operation: DiaryOperation): Prom
   });
 }
 
-async function completeOperation(ownerId: string, operation: DiaryOperation): Promise<void> {
-  await withStore([DIARY_STORE, OPERATION_STORE], "readwrite", async (stores) => {
+async function completeOperation(
+  ownerId: string,
+  operation: DiaryOperation,
+  serverId?: string | null,
+): Promise<void> {
+  await withStore([DIARY_STORE, OPERATION_STORE, DRAFT_STORE], "readwrite", async (stores) => {
     const operationStore = stores[OPERATION_STORE];
     const diaryStore = stores[DIARY_STORE];
+    const draftStore = stores[DRAFT_STORE];
     const key: IDBValidKey = [ownerId, operation.id];
     const latest = (await requestResult(operationStore.get(key))) as DiaryOperation | undefined;
     if (latest?.revision !== operation.revision) {
@@ -351,6 +455,33 @@ async function completeOperation(ownerId: string, operation: DiaryOperation): Pr
       return;
     }
     await requestResult(operationStore.delete(key));
+    const tombstone = await requestResult(draftStore.get([
+      ownerId,
+      `deleted:${operation.localId}`,
+    ])) as FormDraft | undefined;
+    if (tombstone) {
+      if (serverId) {
+        const deletionKey = `delete:${operation.localId}`;
+        const deletion = await requestResult(operationStore.get([
+          ownerId,
+          deletionKey,
+        ])) as DiaryOperation | undefined;
+        if (deletion?.kind === "DELETE") {
+          await requestResult(operationStore.put({
+            ...deletion,
+            payload: { ...(deletion.payload ?? {}), serverId },
+            status: "PENDING",
+            revision: deletion.revision + 1,
+          }));
+        }
+        await requestResult(draftStore.put({
+          ...tombstone,
+          form: { ...tombstone.form, serverId },
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+      return;
+    }
     const all = (await requestResult(operationStore.getAll())) as DiaryOperation[];
     const hasMore = all.some((item) => item.ownerId === ownerId && item.localId === operation.localId);
     if (!hasMore) await requestResult(diaryStore.delete([ownerId, operation.localId]));
@@ -368,8 +499,15 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
     await updateOperation(ownerId, { ...operation, status: "AUTH_REQUIRED", error: "The signed-in field officer changed. Switch back to the original account to sync this data." });
     return "auth";
   }
-  const diary = await getDiary(ownerId, operation.localId);
-  if (!diary) {
+  const tombstone = operation.kind === "DELETE"
+    ? await withStore(DRAFT_STORE, "readonly", async ({ [DRAFT_STORE]: store }) =>
+      requestResult(store.get([ownerId, `deleted:${operation.localId}`])) as Promise<FormDraft | undefined>,
+    )
+    : undefined;
+  const diary = operation.kind === "DELETE"
+    ? undefined
+    : await getDiary(ownerId, operation.localId);
+  if (operation.kind !== "DELETE" && !diary) {
     await updateOperation(ownerId, { ...operation, status: "FAILED", error: "The local diary data is missing; queued data was retained." });
     return "failed";
   }
@@ -382,7 +520,7 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
     method = "POST";
     body = JSON.stringify(operation.payload);
   } else if (operation.kind === "UPDATE") {
-    const serverId = diary.serverId;
+    const serverId = diary!.serverId;
     if (!serverId) {
       await updateOperation(ownerId, { ...operation, status: "FAILED", error: "The diary has not been created on the server yet." });
       return "failed";
@@ -390,8 +528,20 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
     path = `/api/v1/field/forms/daily-diary/${serverId}`;
     method = "PUT";
     body = JSON.stringify(operation.payload);
+  } else if (operation.kind === "DELETE") {
+    const serverId = typeof operation.payload?.serverId === "string"
+      ? operation.payload.serverId
+      : typeof tombstone?.form.serverId === "string"
+        ? tombstone.form.serverId
+        : null;
+    if (!serverId) {
+      await completeOperation(ownerId, operation);
+      return "ok";
+    }
+    path = `/api/v1/field/forms/daily-diary/${serverId}`;
+    method = "DELETE";
   } else {
-    const serverId = diary.serverId;
+    const serverId = diary!.serverId;
     if (!serverId) {
       await updateOperation(ownerId, { ...operation, status: "FAILED", error: "The diary must be saved before it can be submitted." });
       return "failed";
@@ -409,10 +559,18 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
   if (response.success) {
     if (operation.kind === "CREATE") {
       const serverId = response.data.diary_id;
-      await saveOfflineDiary({ ...diary, serverId, status: "DRAFT", syncError: null });
+      await saveOfflineDiary({ ...diary!, serverId, status: "DRAFT", syncError: null });
     } else if (operation.kind === "SUBMIT") {
-      await saveOfflineDiary({ ...diary, status: "DRAFT", syncError: null });
+      await saveOfflineDiary({ ...diary!, status: "DRAFT", syncError: null });
     }
+    await completeOperation(
+      ownerId,
+      operation,
+      operation.kind === "CREATE" ? response.data.diary_id : diary?.serverId,
+    );
+    return "ok";
+  }
+  if (operation.kind === "DELETE" && response.status === 404) {
     await completeOperation(ownerId, operation);
     return "ok";
   }
@@ -447,8 +605,16 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
     });
     if (retry.success) {
       if (operation.kind === "CREATE") {
-        await saveOfflineDiary({ ...diary, serverId: retry.data.diary_id, status: "DRAFT", syncError: null });
+        await saveOfflineDiary({ ...diary!, serverId: retry.data.diary_id, status: "DRAFT", syncError: null });
       }
+      await completeOperation(
+        ownerId,
+        operation,
+        operation.kind === "CREATE" ? retry.data.diary_id : diary?.serverId,
+      );
+      return "ok";
+    }
+    if (operation.kind === "DELETE" && retry.status === 404) {
       await completeOperation(ownerId, operation);
       return "ok";
     }
@@ -464,7 +630,12 @@ async function syncOperation(ownerId: string, operation: DiaryOperation): Promis
     }
   }
 
-  await updateOperation(ownerId, { ...operation, status: "FAILED", attempts: MAX_RETRIES, error: message });
+  await updateOperation(ownerId, {
+    ...operation,
+    status: operation.kind === "DELETE" ? "PENDING" : "FAILED",
+    attempts: MAX_RETRIES,
+    error: message,
+  });
   await failDiary(ownerId, operation.localId, message);
   return "failed";
 }
@@ -477,13 +648,25 @@ export async function syncDiaryQueue(ownerId: string): Promise<SyncResult> {
   if (!token) return "busy";
 
   try {
-    const operations = await listOperations(ownerId);
-    for (const operation of operations) {
+    const processed = new Set<string>();
+    while (true) {
+      const operations = await listOperations(ownerId);
+      const operation = operations.find((item) =>
+        !processed.has(item.id) &&
+        item.status !== "FAILED" &&
+        item.status !== "AUTH_REQUIRED",
+      );
+      if (!operation) {
+        if (operations.some((item) => item.status === "AUTH_REQUIRED")) return "auth_required";
+        if (operations.some((item) => item.status === "FAILED")) return "failed";
+        break;
+      }
       if (operation.status === "AUTH_REQUIRED") return "auth_required";
       if (operation.status === "FAILED") return "failed";
       const result = await syncOperation(ownerId, operation);
       if (result === "auth") return "auth_required";
       if (result === "failed") return "failed";
+      processed.add(operation.id);
     }
     notifyOfflineQueueChanged();
     return "synced";

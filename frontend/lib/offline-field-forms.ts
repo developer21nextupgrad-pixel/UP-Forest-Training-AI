@@ -16,7 +16,7 @@ const MAX_RETRIES = 5;
 
 export type OfflineFieldModule = "PATROL_REPORT" | "INCIDENT_REPORT" | "OFFENCE_SEIZURE";
 export type FieldSyncState = "Online" | "Offline" | "Pending Sync" | "Syncing" | "Synced" | "Sync Failed";
-export type FieldOperationKind = "CREATE" | "UPDATE" | "SUBMIT" | "EVIDENCE_UPLOAD" | "EVIDENCE_IDENTIFY" | "EVIDENCE_DELETE";
+export type FieldOperationKind = "CREATE" | "UPDATE" | "SUBMIT" | "EVIDENCE_UPLOAD" | "EVIDENCE_IDENTIFY" | "EVIDENCE_DELETE" | "DELETE_REPORT";
 
 export type OfflineFieldRecord = {
   ownerId: string;
@@ -156,6 +156,10 @@ export async function saveOfflineFormDraft<T extends Record<string, unknown>>(
 ): Promise<void> {
   const value: OfflineFormDraft<T> = { ownerId, module, key, snapshot, updatedAt: new Date().toISOString() };
   await withStores([DRAFTS], "readwrite", async ({ [DRAFTS]: store }) => {
+    if (typeof snapshot.localId === "string" &&
+      await requestValue(store.get([ownerId, module, `deleted:${snapshot.localId}`]))) {
+      throw new Error("This report was deleted and its editor draft cannot be restored.");
+    }
     await requestValue(store.put(value));
   });
 }
@@ -237,7 +241,7 @@ export async function enqueueOfflineFieldOperation(
   const operationId = kind === "CREATE"
     ? fieldCreateOperationId(module, record.localId)
     : `${kind.toLowerCase()}:${module.toLowerCase()}:${record.localId}`;
-  await withStores([RECORDS, OPERATIONS, LOCKS], "readwrite", async (stores) => {
+  await withStores([RECORDS, OPERATIONS, DRAFTS, LOCKS], "readwrite", async (stores) => {
     const operationStore = stores[OPERATIONS];
     const recordStore = stores[RECORDS];
     const recordKey: IDBValidKey = [ownerId, module, record.localId];
@@ -257,7 +261,22 @@ export async function enqueueOfflineFieldOperation(
       Date.now(),
       ...all.filter((item) => item?.ownerId === ownerId && item.module === module).map((item) => item.createdAt + 1),
     );
-    const payload = kind === "SUBMIT" || kind === "EVIDENCE_UPLOAD" || kind === "EVIDENCE_IDENTIFY" || kind === "EVIDENCE_DELETE"
+    const tombstones = await requestValue(stores[DRAFTS].getAll()) as OfflineFormDraft<Record<string, unknown>>[];
+    if (tombstones.some((draft) =>
+      draft?.ownerId === ownerId &&
+      draft.module === module &&
+      draft.key === `deleted:${record.localId}`,
+    )) {
+      throw new Error("This report has been deleted and cannot be queued for synchronization.");
+    }
+    const pendingDeletion = all.some((item) =>
+      item?.ownerId === ownerId &&
+      item.module === module &&
+      item.localId === record.localId &&
+      item.kind === "DELETE_REPORT",
+    );
+    if (pendingDeletion) throw new Error("This report is queued for deletion and cannot be changed.");
+    const payload = kind === "SUBMIT" || kind === "EVIDENCE_UPLOAD" || kind === "EVIDENCE_IDENTIFY" || kind === "EVIDENCE_DELETE" || kind === "DELETE_REPORT"
       ? undefined
       : {
           ...mergedRecord.payload,
@@ -284,6 +303,118 @@ export async function enqueueOfflineFieldOperation(
     await requestQueueWake(stores, ownerId, module);
   });
   notifyOfflineQueueChanged();
+}
+
+export async function enqueueOfflineFieldReportDeletion(
+  ownerId: string,
+  module: OfflineFieldModule,
+  record: OfflineFieldRecord,
+): Promise<void> {
+  if (record.ownerId !== ownerId || record.module !== module) {
+    throw new Error("Report deletion must match the record owner and module.");
+  }
+  const operationId = `delete-report:${module.toLowerCase()}:${record.localId}`;
+  await withStores([RECORDS, OPERATIONS, DRAFTS, LOCKS], "readwrite", async (stores) => {
+    const operationStore = stores[OPERATIONS];
+    const recordStore = stores[RECORDS];
+    const draftStore = stores[DRAFTS];
+    const all = await requestValue(operationStore.getAll()) as Operation[];
+    const reportOperations = all.filter((item) =>
+      item?.ownerId === ownerId &&
+      item.module === module &&
+      item.localId === record.localId,
+    );
+    const needsCreateRecovery = !record.serverId && reportOperations.some((item) =>
+      (item.kind === "CREATE" ||
+        (module === "INCIDENT_REPORT" && item.kind === "UPDATE")) &&
+      (item.status === "SYNCING" || item.attempts > 0),
+    );
+    const needsServerDelete = Boolean(record.serverId || needsCreateRecovery);
+    for (const operation of reportOperations) {
+      if (operation.id === operationId || operation.status === "SYNCING") continue;
+      if (needsCreateRecovery &&
+        (operation.kind === "CREATE" ||
+          (module === "INCIDENT_REPORT" && operation.kind === "UPDATE"))) {
+        await requestValue(operationStore.put({
+          ...operation,
+          status: "PENDING",
+          attempts: 0,
+          error: null,
+        }));
+        continue;
+      }
+      await requestValue(operationStore.delete([ownerId, module, operation.id]));
+    }
+    await requestValue(draftStore.put({
+      ownerId,
+      module,
+      key: `deleted:${record.localId}`,
+      snapshot: { localId: record.localId, serverId: record.serverId },
+      updatedAt: new Date().toISOString(),
+    } satisfies OfflineFormDraft<Record<string, unknown>>));
+    if (needsServerDelete) {
+      const previous = reportOperations.find((item) => item.id === operationId);
+      const createdAt = Math.max(
+        Date.now(),
+        ...reportOperations.map((item) => item.createdAt + 1),
+      );
+      await requestValue(operationStore.put({
+        ownerId,
+        module,
+        id: operationId,
+        localId: record.localId,
+        kind: "DELETE_REPORT",
+        payload: { serverId: record.serverId },
+        createdAt: previous?.createdAt ?? createdAt,
+        revision: (previous?.revision ?? 0) + 1,
+        attempts: 0,
+        status: "PENDING",
+        error: null,
+      } satisfies Operation));
+      await requestQueueWake(stores, ownerId, module);
+    } else {
+      for (const operation of reportOperations) {
+        await requestValue(operationStore.delete([ownerId, module, operation.id]));
+      }
+    }
+    await requestValue(recordStore.delete([ownerId, module, record.localId]));
+  });
+  notifyOfflineQueueChanged();
+}
+
+export async function getOfflineFieldFormDeletedServerIds(
+  ownerId: string,
+  module: OfflineFieldModule,
+): Promise<Set<string>> {
+  return withStores([DRAFTS], "readonly", async ({ [DRAFTS]: store }) => {
+    const all = await requestValue(store.getAll()) as OfflineFormDraft<Record<string, unknown>>[];
+    return new Set(all
+      .filter((draft) => draft?.ownerId === ownerId && draft.module === module &&
+        draft.key.startsWith("deleted:"))
+      .map((draft) => draft.snapshot.serverId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0));
+  });
+}
+
+export async function getOfflineFieldFormDeletedLocalIds(
+  ownerId: string,
+  module: OfflineFieldModule,
+): Promise<Set<string>> {
+  return withStores([DRAFTS], "readonly", async ({ [DRAFTS]: store }) => {
+    const all = await requestValue(store.getAll()) as OfflineFormDraft<Record<string, unknown>>[];
+
+    return new Set(
+      all
+        .filter(
+          (draft) =>
+            draft?.ownerId === ownerId &&
+            draft.module === module &&
+            draft.key.startsWith("deleted:"),
+        )
+        .map((draft) => draft.snapshot.localId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+  });
 }
 
 export async function persistPatrolMetadataBeforeWildlifeEvidence(
@@ -331,9 +462,14 @@ export async function enqueueOfflineEvidenceUpload(
     (moduleName !== "PATROL_REPORT" || !wildlife?.sightingId || !wildlife.photoId)) {
     throw new Error("Wildlife evidence uploads require a Patrol Report sighting and photo ID.");
   }
-  await withStores([RECORDS, OPERATIONS, LOCKS], "readwrite", async (stores) => {
+  await withStores([RECORDS, OPERATIONS, DRAFTS, LOCKS], "readwrite", async (stores) => {
     const operationStore = stores[OPERATIONS];
     const recordStore = stores[RECORDS];
+    if (await requestValue(stores[DRAFTS].get([
+      ownerId,
+      moduleName,
+      `deleted:${record.localId}`,
+    ]))) throw new Error("This report was deleted and cannot receive new evidence uploads.");
     const recordKey: IDBValidKey = [ownerId, moduleName, record.localId];
     const latestRecord = await requestValue(recordStore.get(recordKey)) as OfflineFieldRecord | undefined;
     let mergedRecord = mergeOfflineFieldRecord(
@@ -548,8 +684,13 @@ export async function enqueueOfflineWildlifeIdentification(
     throw new Error("Wildlife identification requires a saved Patrol Report and uploaded photo.");
   }
   const operationId = `wildlife-identify:${record.localId}:${photoId}`;
-  const operation = await withStores([RECORDS, OPERATIONS, LOCKS], "readwrite", async (stores) => {
+  const operation = await withStores([RECORDS, OPERATIONS, DRAFTS, LOCKS], "readwrite", async (stores) => {
     const operationStore = stores[OPERATIONS];
+    if (await requestValue(stores[DRAFTS].get([
+      ownerId,
+      record.module,
+      `deleted:${record.localId}`,
+    ]))) throw new Error("This report was deleted and cannot receive wildlife identification.");
     const existing = await requestValue(operationStore.get([ownerId, record.module, operationId])) as Operation | undefined;
     const recordKey: IDBValidKey = [ownerId, record.module, record.localId];
     const latestRecord = await requestValue(stores[RECORDS].get(recordKey)) as OfflineFieldRecord | undefined;
@@ -646,8 +787,13 @@ export async function enqueueOfflineEvidenceDelete(
     throw new Error("Offline evidence deletion must belong to the owning officer.");
   }
   const operationId = `evidence-delete:${record.localId}:${evidenceId}`;
-  await withStores([RECORDS, OPERATIONS, LOCKS], "readwrite", async (stores) => {
+  await withStores([RECORDS, OPERATIONS, DRAFTS, LOCKS], "readwrite", async (stores) => {
     const operationStore = stores[OPERATIONS];
+    if (await requestValue(stores[DRAFTS].get([
+      ownerId,
+      moduleName,
+      `deleted:${record.localId}`,
+    ]))) throw new Error("This report was deleted and cannot queue evidence deletion.");
     const recordKey: IDBValidKey = [ownerId, moduleName, record.localId];
     const latestRecord = await requestValue(stores[RECORDS].get(recordKey)) as OfflineFieldRecord | undefined;
     const mergedRecord = mergeOfflineFieldRecord(
@@ -741,7 +887,13 @@ async function markOperation(ownerId: string, module: OfflineFieldModule, operat
 }
 
 async function saveRecord(record: OfflineFieldRecord): Promise<void> {
-  await withStores([RECORDS], "readwrite", async ({ [RECORDS]: store }) => {
+  await withStores([RECORDS, DRAFTS], "readwrite", async ({ [RECORDS]: store, [DRAFTS]: drafts }) => {
+    const tombstone = await requestValue(drafts.get([
+      record.ownerId,
+      record.module,
+      `deleted:${record.localId}`,
+    ]));
+    if (tombstone) return;
     const key: IDBValidKey = [record.ownerId, record.module, record.localId];
     const latest = await requestValue(store.get(key)) as OfflineFieldRecord | undefined;
     const merged = mergeOfflineFieldRecord(latest, record);
@@ -969,7 +1121,14 @@ export async function persistOfflineFieldRecord(
   if (record.ownerId !== ownerId) {
     throw new Error("Offline form data must belong to the owning officer.");
   }
-  return withStores([RECORDS], "readwrite", async ({ [RECORDS]: store }) => {
+  return withStores([RECORDS, DRAFTS], "readwrite", async ({ [RECORDS]: store, [DRAFTS]: drafts }) => {
+    if (await requestValue(drafts.get([
+      ownerId,
+      record.module,
+      `deleted:${record.localId}`,
+    ]))) {
+      throw new Error("This report was deleted and cannot be saved again.");
+    }
     const key: IDBValidKey = [ownerId, record.module, record.localId];
     const latest = await requestValue(store.get(key)) as OfflineFieldRecord | undefined;
     const merged = mergeOfflineFieldRecord(latest, record);
@@ -984,10 +1143,16 @@ async function updateStoredRecord(
   localId: string,
   update: (latest: OfflineFieldRecord | undefined) => OfflineFieldRecord,
 ): Promise<OfflineFieldRecord> {
-  return withStores([RECORDS], "readwrite", async ({ [RECORDS]: store }) => {
+  return withStores([RECORDS, DRAFTS], "readwrite", async ({ [RECORDS]: store, [DRAFTS]: drafts }) => {
     const key: IDBValidKey = [ownerId, module, localId];
     const latest = await requestValue(store.get(key)) as OfflineFieldRecord | undefined;
     const updated = update(latest);
+    const tombstone = await requestValue(drafts.get([
+      ownerId,
+      module,
+      `deleted:${localId}`,
+    ]));
+    if (tombstone) return latest ?? updated;
     await requestValue(store.put(updated));
     return updated;
   });
@@ -1185,9 +1350,10 @@ async function releaseLock(
 }
 
 async function completeOperation(operation: Operation, record: OfflineFieldRecord, serverId: string | null): Promise<void> {
-  await withStores([RECORDS, OPERATIONS], "readwrite", async (stores) => {
+  await withStores([RECORDS, OPERATIONS, DRAFTS], "readwrite", async (stores) => {
     const operationStore = stores[OPERATIONS];
     const recordStore = stores[RECORDS];
+    const draftStore = stores[DRAFTS];
     const key: IDBValidKey = [operation.ownerId, operation.module, operation.id];
     const recordKey: IDBValidKey = [operation.ownerId, operation.module, operation.localId];
     const current = await requestValue(operationStore.get(key)) as Operation | undefined;
@@ -1196,6 +1362,35 @@ async function completeOperation(operation: Operation, record: OfflineFieldRecor
       return;
     }
     await requestValue(operationStore.delete(key));
+    const tombstone = await requestValue(draftStore.get([
+      operation.ownerId,
+      operation.module,
+      `deleted:${operation.localId}`,
+    ])) as OfflineFormDraft<Record<string, unknown>> | undefined;
+    if (tombstone) {
+      if (serverId) {
+        const deletionKey = [
+          operation.ownerId,
+          operation.module,
+          `delete-report:${operation.module.toLowerCase()}:${operation.localId}`,
+        ];
+        const deletion = await requestValue(operationStore.get(deletionKey)) as Operation | undefined;
+        if (deletion?.kind === "DELETE_REPORT") {
+          await requestValue(operationStore.put({
+            ...deletion,
+            payload: { serverId },
+            status: "PENDING",
+            revision: deletion.revision + 1,
+          }));
+        }
+        await requestValue(draftStore.put({
+          ...tombstone,
+          snapshot: { ...tombstone.snapshot, serverId },
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+      return;
+    }
     const latestRecord = await requestValue(recordStore.get(recordKey)) as OfflineFieldRecord | undefined;
     const storedStatus = latestRecord?.status ?? record.status;
     const status = operation.kind === "SUBMIT" ? "SUBMITTED" : storedStatus;
@@ -1474,6 +1669,86 @@ async function syncOne(operation: Operation): Promise<"ok" | "auth" | "failed" |
       error: "The signed-in field officer changed. Switch back to the original account to sync this data.",
     });
     return "auth";
+  }
+  if (operation.kind === "DELETE_REPORT") {
+    const storedServerId = operation.payload?.serverId;
+    const tombstone = await withStores([DRAFTS], "readonly", async ({ [DRAFTS]: store }) =>
+      requestValue(store.get([
+        operation.ownerId,
+        operation.module,
+        `deleted:${operation.localId}`,
+      ])) as Promise<OfflineFormDraft<Record<string, unknown>> | undefined>,
+    );
+    const serverId = typeof storedServerId === "string"
+      ? storedServerId
+      : typeof tombstone?.snapshot.serverId === "string"
+        ? tombstone.snapshot.serverId
+        : null;
+    if (!serverId) {
+      const createStillPending = await withStores([OPERATIONS], "readonly", async ({ [OPERATIONS]: store }) => {
+        const all = await requestValue(store.getAll()) as Operation[];
+        return all.some((item) =>
+          item?.ownerId === operation.ownerId &&
+          item.module === operation.module &&
+          item.localId === operation.localId &&
+          item.kind === "CREATE",
+        );
+      });
+      if (createStillPending) return "deferred";
+      await withStores([OPERATIONS], "readwrite", async ({ [OPERATIONS]: store }) => {
+        await requestValue(store.delete([operation.ownerId, operation.module, operation.id]));
+      });
+      notifyOfflineQueueChanged();
+      return "ok";
+    }
+    let response = await apiRequest<Record<string, unknown>>(
+      `${CONFIG[operation.module].path}/${serverId}`,
+      { method: "DELETE", timeoutMs: 15_000 },
+    );
+    for (let attempt = 1; !response.success && response.status !== 404; attempt += 1) {
+      const retryable = response.code === "NETWORK" ||
+        response.code === "TIMEOUT" ||
+        response.code === "SERVER_ERROR" ||
+        (response.status !== undefined && response.status >= 500);
+      if (!retryable || attempt > MAX_RETRIES) {
+        const error = response.message || "Unable to delete the saved report.";
+        await markOperation(operation.ownerId, operation.module, {
+          ...operation,
+          status: response.status === 401 || response.status === 403 ? "AUTH_REQUIRED" : retryable ? "PENDING" : "FAILED",
+          retryable,
+          attempts: attempt - 1,
+          responseStatus: response.status,
+          responseCode: response.code,
+          error,
+        });
+        return response.status === 401 || response.status === 403 ? "auth" : "failed";
+      }
+      await new Promise((resolve) =>
+        window.setTimeout(resolve, Math.min(1_000 * 2 ** (attempt - 1), 16_000)),
+      );
+      if (!(await checkDiaryBackendReachable())) continue;
+      response = await apiRequest<Record<string, unknown>>(
+        `${CONFIG[operation.module].path}/${serverId}`,
+        { method: "DELETE", timeoutMs: 15_000 },
+      );
+    }
+    if (!response.success && response.status !== 404) {
+      const error = response.message || "Unable to delete the saved report.";
+      await markOperation(operation.ownerId, operation.module, {
+        ...operation,
+        status: response.status === 401 || response.status === 403 ? "AUTH_REQUIRED" : "FAILED",
+        retryable: false,
+        responseStatus: response.status,
+        responseCode: response.code,
+        error,
+      });
+      return response.status === 401 || response.status === 403 ? "auth" : "failed";
+    }
+    await withStores([OPERATIONS], "readwrite", async ({ [OPERATIONS]: store }) => {
+      await requestValue(store.delete([operation.ownerId, operation.module, operation.id]));
+    });
+    notifyOfflineQueueChanged();
+    return "ok";
   }
   const savedRecord = await getOfflineFormRecord(operation.ownerId, operation.module, operation.localId);
   if (!savedRecord) {
@@ -2036,13 +2311,15 @@ export async function syncOfflineFieldFormQueue(
           item.status !== "CANCELLED" &&
           (
             !item.id || !item.localId ||
-            !["CREATE", "UPDATE", "SUBMIT", "EVIDENCE_UPLOAD", "EVIDENCE_IDENTIFY", "EVIDENCE_DELETE"].includes(item.kind) ||
+            !["CREATE", "UPDATE", "SUBMIT", "EVIDENCE_UPLOAD", "EVIDENCE_IDENTIFY", "EVIDENCE_DELETE", "DELETE_REPORT"].includes(item.kind) ||
             !Number.isFinite(item.createdAt) || !Number.isFinite(item.revision) ||
             !["PENDING", "SYNCING", "FAILED", "AUTH_REQUIRED"].includes(item.status)
           )
         )) throw new Error("A queued field operation is malformed and has been retained.");
         const savePriority = (candidate: Operation) =>
-          candidate.module === "PATROL_REPORT" &&
+          candidate.kind === "DELETE_REPORT"
+            ? -1
+            : candidate.module === "PATROL_REPORT" &&
           (candidate.kind === "CREATE" || candidate.kind === "UPDATE")
             ? 0
             : 1;

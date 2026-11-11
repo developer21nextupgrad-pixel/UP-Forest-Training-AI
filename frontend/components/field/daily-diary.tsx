@@ -4,9 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "@/lib/api";
 import { getStoredUser } from "@/lib/auth";
 import { loadDailyDiaryList } from "@/lib/daily-diary-list";
+import { Trash2 } from "lucide-react";
 import {
     clearDiaryFormDraft,
+    enqueueDiaryDeletion,
     enqueueDiaryOperation,
+    getDeletedDiaryServerIds,
     getOfflineDiaries,
     loadDiaryFormDraft,
     notifyOfflineQueueChanged,
@@ -47,6 +50,8 @@ type Diary = {
     updated_at?: string | null;
     submitted_at?: string | null;
     sync_error?: string | null;
+    local_id?: string;
+    server_id?: string | null;
 };
 
 type DailyDiaryProps = {
@@ -75,6 +80,7 @@ export function DailyDiary({ onClose }: DailyDiaryProps) {
 
     const [loading, setLoading] = useState(false);
     const [loadingDiaries, setLoadingDiaries] = useState(false);
+    const [deletingId, setDeletingId] = useState<string | null>(null);
     const [extracting, setExtracting] = useState(false);
     const [message, setMessage] = useState("");
     const [error, setError] = useState("");
@@ -92,6 +98,8 @@ export function DailyDiary({ onClose }: DailyDiaryProps) {
         additional_remarks: record.payload.additional_remarks,
         updated_at: record.updatedAt,
         sync_error: record.syncError,
+        local_id: record.localId,
+        server_id: record.serverId,
     }), []);
 
     const loadDiaries = useCallback(async () => {
@@ -101,13 +109,14 @@ export function DailyDiary({ onClose }: DailyDiaryProps) {
 
             const serverDiaries = await loadDailyDiaryList<Diary>();
             const offlineDiaries = ownerId ? await getOfflineDiaries(ownerId) : [];
+            const deletedIds = ownerId ? await getDeletedDiaryServerIds(ownerId) : new Set<string>();
             const localRows = offlineDiaries.map(localDiaryToView);
             const serverIds = new Set(serverDiaries.map((diary) => diary.diary_id));
             setDiaries([
                 ...serverDiaries.map((serverDiary) => {
                     const local = localRows.find((diary) => diary.diary_id === serverDiary.diary_id);
                     return local?.status === "PENDING_SUBMISSION" ? local : serverDiary;
-                }),
+                }).filter((diary) => !deletedIds.has(diary.diary_id)),
                 ...localRows.filter((diary) => !serverIds.has(diary.diary_id)),
             ]);
 
@@ -480,6 +489,66 @@ export function DailyDiary({ onClose }: DailyDiaryProps) {
             top: 0,
             behavior: "smooth",
         });
+    };
+
+    const handleDelete = async (diary: Diary) => {
+        const label = diary.subject || "Daily Diary";
+        if (!window.confirm(`Delete "${label}" (${diary.diary_id})? This removes the report from your saved reports.`)) return;
+        if (!ownerId || deletingId) return;
+        setDeletingId(diary.diary_id);
+        try {
+            const cached = await getOfflineDiaries(ownerId);
+            const local = cached.find((item) =>
+                item.localId === diary.local_id ||
+                item.localId === diary.diary_id ||
+                item.serverId === diary.diary_id,
+            );
+            const localRecordId = local?.localId ?? diary.local_id ?? diary.diary_id;
+            const record: OfflineDiary = {
+                ownerId,
+                localId: localRecordId,
+
+                serverId:
+                    local?.serverId ??
+                    diary.server_id ??
+                    (typeof diary.diary_id === "string" &&
+                    !diary.diary_id.startsWith("local:")
+                        ? diary.diary_id
+                        : null),
+
+                payload: local?.payload ?? {
+                    diary_date: diary.diary_date ?? null,
+                    subject: diary.subject ?? null,
+                    description: diary.description ?? null,
+                    location: diary.location ?? null,
+                    activities: diary.activities ?? [],
+                    observations: diary.observations ?? null,
+                    additional_remarks: diary.additional_remarks ?? null,
+                    source_text: diary.source_text ?? null,
+                },
+                status: local?.status ?? "DRAFT",
+                updatedAt: new Date().toISOString(),
+                syncError: null,
+            };
+            await enqueueDiaryDeletion(ownerId, record);
+            setDiaries((current) => current.filter((item) => item.diary_id !== diary.diary_id));
+            if (editingId === diary.diary_id) resetForm();
+            if (navigator.onLine) {
+                const result = await syncDiaryQueue(ownerId);
+                if (result === "synced") {
+                    setMessage("Daily diary deleted successfully.");
+                    await loadDiaries();
+                } else if (result === "failed" || result === "auth_required") {
+                    setError("Deletion is queued on this device and will be synchronized when the connection and session are available.");
+                }
+            } else {
+                setMessage("Deletion saved on this device and will sync when you're back online.");
+            }
+        } catch (deleteError) {
+            setError(deleteError instanceof Error ? deleteError.message : "Unable to delete daily diary.");
+        } finally {
+            setDeletingId(null);
+        }
     };
 
     const handleSubmit = async (diaryId: string) => {
@@ -965,6 +1034,16 @@ export function DailyDiary({ onClose }: DailyDiaryProps) {
                                                 </span>
                                             )}
                                         </>
+                                    )}
+                                    {diary.status !== "SUBMITTED" && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleDelete(diary)}
+                                            disabled={deletingId !== null}
+                                            className="inline-flex items-center gap-2 rounded-lg border border-red-300 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                        >
+                                            {deletingId === diary.diary_id ? "Deleting..." : <><Trash2 className="h-4 w-4" />Delete</>}
+                                        </button>
                                     )}
                                 </div>
                             </div>

@@ -109,7 +109,10 @@ export function useOfflineDiarySync(ownerId: string | null) {
       updateState("Pending Sync");
       void syncNow();
     };
-    const onQueueChanged = () => void refreshCount();
+    const onQueueChanged = () => {
+      void refreshCount();
+      if (navigator.onLine) void syncNow();
+    };
     const onOffline = () => updateState("Offline");
     const onVisibility = () => {
       if (document.visibilityState === "visible") void updateConnectivity();

@@ -25,6 +25,7 @@ from app.models import (
     DailyDiary,
     Evidence,
     FieldPatrolReport,
+    FieldReportDeletionTombstone,
     IncidentReport,
     OffenceSeizureReport,
     User,
@@ -44,6 +45,7 @@ async def test_daily_diary_create_retries_are_idempotent_and_officer_scoped():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(User.__table__.create)
+        await connection.run_sync(FieldReportDeletionTombstone.__table__.create)
         await connection.run_sync(DailyDiary.__table__.create)
 
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -110,6 +112,7 @@ async def test_daily_diary_list_returns_only_the_authenticated_officers_records(
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(User.__table__.create)
+        await connection.run_sync(FieldReportDeletionTombstone.__table__.create)
         await connection.run_sync(DailyDiary.__table__.create)
 
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -148,6 +151,7 @@ async def test_remaining_field_form_create_retries_are_idempotent_and_officer_sc
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(User.__table__.create)
+        await connection.run_sync(FieldReportDeletionTombstone.__table__.create)
         await connection.run_sync(FieldPatrolReport.__table__.create)
         await connection.run_sync(IncidentReport.__table__.create)
         await connection.run_sync(OffenceSeizureReport.__table__.create)
@@ -280,6 +284,7 @@ async def test_repeated_field_report_submissions_return_existing_success():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(User.__table__.create)
+        await connection.run_sync(FieldReportDeletionTombstone.__table__.create)
         await connection.run_sync(FieldPatrolReport.__table__.create)
         await connection.run_sync(IncidentReport.__table__.create)
         await connection.run_sync(OffenceSeizureReport.__table__.create)
@@ -335,6 +340,7 @@ async def test_evidence_upload_retry_with_same_operation_id_does_not_duplicate_f
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as connection:
         await connection.run_sync(User.__table__.create)
+        await connection.run_sync(FieldReportDeletionTombstone.__table__.create)
         await connection.run_sync(OffenceSeizureReport.__table__.create)
         await connection.run_sync(Evidence.__table__.create)
 

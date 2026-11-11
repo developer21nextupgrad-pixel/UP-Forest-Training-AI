@@ -2,7 +2,7 @@
 
 
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 import {
 
@@ -29,13 +29,17 @@ import { toast } from "sonner";
 import { apiRequest } from "@/lib/api";
 import {
     createFieldLocalId,
+    enqueueOfflineFieldReportDeletion,
     enqueueOfflineFieldOperation,
     fieldCreateOperationId,
     fieldSyncableFailure,
+    getOfflineFieldFormDeletedServerIds,
+    getOfflineFieldFormRecords,
     getOfflineFormRecord,
     loadOfflineFormDraft,
     saveOfflineFormDraft,
     useOfflineFieldForm,
+    syncOfflineFieldFormQueue,
     type OfflineFieldRecord,
 } from "@/lib/offline-field-forms";
 import { OfflineFieldFormControls } from "./offline-field-form-controls";
@@ -278,6 +282,34 @@ function createNewFields(): IncidentFields {
 
 }
 
+function offlineIncidentToView(record: OfflineFieldRecord): IncidentReport {
+    const payload = record.payload;
+    return {
+        ...payload,
+        incident_id: record.serverId ?? record.localId,
+        form_type: "INCIDENT_REPORT",
+        status: record.status === "SUBMITTED" ? "SUBMITTED" : "DRAFT",
+        incident_date: typeof payload.incident_date === "string" ? payload.incident_date : null,
+        incident_time: typeof payload.incident_time === "string" ? payload.incident_time : null,
+        division: typeof payload.division === "string" ? payload.division : null,
+        range_name: typeof payload.range_name === "string" ? payload.range_name : null,
+        beat: typeof payload.beat === "string" ? payload.beat : null,
+        location: typeof payload.location === "string" ? payload.location : null,
+        incident_type: typeof payload.incident_type === "string" ? payload.incident_type : null,
+        reported_by: typeof payload.reported_by === "string" ? payload.reported_by : null,
+        persons_involved: Array.isArray(payload.persons_involved)
+            ? payload.persons_involved.filter((value): value is string => typeof value === "string")
+            : [],
+        wildlife_involved: typeof payload.wildlife_involved === "string" ? payload.wildlife_involved : null,
+        incident_description: typeof payload.incident_description === "string" ? payload.incident_description : null,
+        immediate_action_taken: typeof payload.immediate_action_taken === "string" ? payload.immediate_action_taken : null,
+        authorities_informed: typeof payload.authorities_informed === "string" ? payload.authorities_informed : null,
+        injury_or_damage: typeof payload.injury_or_damage === "string" ? payload.injury_or_damage : null,
+        evidence_details: typeof payload.evidence_details === "string" ? payload.evidence_details : null,
+        additional_remarks: typeof payload.additional_remarks === "string" ? payload.additional_remarks : null,
+        source_text: typeof payload.source_text === "string" ? payload.source_text : null,
+    };
+}
 
 
 export function IncidentReport() {
@@ -305,6 +337,7 @@ export function IncidentReport() {
     const [saving, setSaving] = useState(false);
 
     const [submittingId, setSubmittingId] = useState<string | null>(null);
+    const [deletingId, setDeletingId] = useState<string | null>(null);
 
     const [loadingReports, setLoadingReports] = useState(false);
 
@@ -383,7 +416,7 @@ export function IncidentReport() {
 
 
 
-    const loadReports = async () => {
+    const loadReports = useCallback(async () => {
 
         setLoadingReports(true);
 
@@ -411,21 +444,38 @@ export function IncidentReport() {
 
 
 
-            setReports(response.incidents ?? []);
+            const deletedIds = offline.ownerId
+                ? await getOfflineFieldFormDeletedServerIds(offline.ownerId, "INCIDENT_REPORT")
+                : new Set<string>();
+            const localRecords = offline.ownerId
+                ? await getOfflineFieldFormRecords(offline.ownerId, "INCIDENT_REPORT")
+                : [];
+            const localRows = localRecords.map(offlineIncidentToView);
+            const serverIds = new Set((response.incidents ?? []).map((item) => item.incident_id));
+            setReports([
+                ...(response.incidents ?? []).filter((item) => !deletedIds.has(item.incident_id)),
+                ...localRows.filter((item) =>
+                    !deletedIds.has(item.incident_id) && !serverIds.has(item.incident_id),
+                ),
+            ]);
 
         } catch (error) {
-
-            const message =
-
-                error instanceof Error
-
-                    ? error.message
-
-                    : "Unable to load incident reports.";
-
-
-
-            toast.error(message);
+            if (offline.ownerId) {
+                try {
+                    const [localRecords, deletedIds] = await Promise.all([
+                        getOfflineFieldFormRecords(offline.ownerId, "INCIDENT_REPORT"),
+                        getOfflineFieldFormDeletedServerIds(offline.ownerId, "INCIDENT_REPORT"),
+                    ]);
+                    const localRows = localRecords.map(offlineIncidentToView)
+                        .filter((item) => !deletedIds.has(item.incident_id));
+                    setReports(localRows);
+                    if (localRows.length) return;
+                } catch (storageError) {
+                    toast.error(storageError instanceof Error ? storageError.message : "Unable to load offline incident reports.");
+                    return;
+                }
+            }
+            toast.error(error instanceof Error ? error.message : "Unable to load incident reports.");
 
         } finally {
 
@@ -433,7 +483,7 @@ export function IncidentReport() {
 
         }
 
-    };
+    }, [offline.ownerId]);
 
 
 
@@ -441,7 +491,7 @@ export function IncidentReport() {
 
         void loadReports();
 
-    }, []);
+    }, [loadReports]);
 
 
 
@@ -917,117 +967,58 @@ export function IncidentReport() {
 
 
     const handleDelete = async (reportId: string) => {
-
-        const confirmed = window.confirm(
-
-            "Are you sure you want to delete this draft incident report?",
-
-        );
-
-
-
-        if (!confirmed) {
-
+        const report = reports.find((item) => item.incident_id === reportId);
+        if (!report || deletingId) return;
+        if (!window.confirm(`Delete Incident Report ${reportId}? This removes it from your saved reports.`)) return;
+        if (!offline.ownerId) {
+            toast.error("Sign in as a field officer to delete this report.");
             return;
-
         }
-
-
-
+        setDeletingId(reportId);
         try {
-
-            const response = await apiRequest<{
-
-                success: boolean;
-
-                incident_id: string;
-
-                message?: string;
-
-            }>(
-
-                `/api/v1/field/forms/incident/${reportId}`,
-
-                {
-
-                    method: "DELETE",
-
-                },
-
+            const cachedRecords = await getOfflineFieldFormRecords(offline.ownerId, "INCIDENT_REPORT");
+            const cached = cachedRecords.find((item) =>
+                item.localId === reportId || item.serverId === reportId,
+            ) ?? await getOfflineFormRecord(
+                offline.ownerId,
+                "INCIDENT_REPORT",
+                reportId,
             );
-
-
-
-            console.log(
-
-                "INCIDENT DELETE RESPONSE:",
-
-                response,
-
-            );
-
-
-
-            if (!response.success) {
-
-                throw new Error(
-
-                    response.message ??
-
-                    "Unable to delete incident report.",
-
-                );
-
+            const record: OfflineFieldRecord = cached ?? {
+                ownerId: offline.ownerId,
+                module: "INCIDENT_REPORT",
+                localId: reportId,
+                serverId: reportId,
+                payload: Object.fromEntries(
+                    Object.entries(report).filter(([key]) =>
+                        !["incident_id", "form_type", "status", "review_status", "review_comment",
+                            "reviewed_by", "reviewed_at", "created_at", "updated_at",
+                            "submitted_at", "sync_error"].includes(key),
+                    ),
+                ),
+                status: report.status,
+                syncError: null,
+                updatedAt: new Date().toISOString(),
+            };
+            await enqueueOfflineFieldReportDeletion(offline.ownerId, "INCIDENT_REPORT", record);
+            setReports((current) => current.filter((item) => item.incident_id !== reportId));
+            if (editingId === reportId) resetForm();
+            if (navigator.onLine) {
+                const result = await syncOfflineFieldFormQueue(offline.ownerId, "INCIDENT_REPORT");
+                if (result === "synced") {
+                    toast.success("Incident Report deleted.");
+                    await loadReports();
+                } else if (result === "failed" || result === "auth_required") {
+                    toast.error("Report deletion is queued locally and will synchronize when possible.");
+                }
+            } else {
+                toast.success("Report deletion saved offline and will sync when you're back online.");
             }
-
-
-
-            toast.success(
-
-                response.message ??
-
-                "Incident report draft deleted successfully.",
-
-            );
-
-
-
-            if (editingId === reportId) {
-
-                resetForm();
-
-            }
-
-
-
-            await loadReports();
-
         } catch (error) {
-
-            console.error(
-
-                "INCIDENT DELETE ERROR:",
-
-                error,
-
-            );
-
-
-
-            const message =
-
-                error instanceof Error
-
-                    ? error.message
-
-                    : "Unable to delete incident report.";
-
-
-
-            toast.error(message);
-
+            toast.error(error instanceof Error ? error.message : "Unable to delete incident report.");
+        } finally {
+            setDeletingId(null);
         }
-
     };
 
 
@@ -2442,35 +2433,20 @@ export function IncidentReport() {
 
                                             </button>
 
-
-
                                             <button
-
                                                 type="button"
-
-                                                onClick={() =>
-
-                                                    void handleDelete(report.incident_id)
-
-                                                }
-
-                                                className="inline-flex items-center gap-2 rounded-lg border border-red-300 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50"
-
+                                                onClick={() => void handleDelete(report.incident_id)}
+                                                disabled={deletingId !== null}
+                                                className="inline-flex items-center gap-2 rounded-lg border border-red-300 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
                                             >
-
                                                 <XCircle className="h-4 w-4" />
-
-                                                Delete
-
+                                                {deletingId === report.incident_id ? "Deleting..." : "Delete"}
                                             </button>
 
                                         </div>
-
                                     )}
 
                                 </div>
-
-
 
                                 {report.status ===
 

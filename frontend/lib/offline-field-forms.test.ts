@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   enqueueOfflineFieldOperation,
   enqueueOfflineEvidenceUpload,
+  enqueueOfflineFieldReportDeletion,
+  getOfflineFieldFormDeletedServerIds,
   getOfflineFieldFormRecords,
   getOfflineFormRecord,
   getPendingFieldOperationCount,
@@ -151,6 +153,49 @@ describe("Offline field form queue", () => {
     });
     expect(await loadOfflineFormDraft("another-officer", "PATROL_REPORT", "active")).toBeUndefined();
     expect(await loadOfflineFormDraft(OWNER, "INCIDENT_REPORT", "active")).toBeUndefined();
+  });
+
+  it("queues report deletion, preserves unrelated operations, and hides the deleted server report", async () => {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+    const savedRecord = { ...record, serverId: "patrol-server-delete" };
+    const unrelated = { ...record, localId: "patrol-local-unrelated" };
+    await persistOfflineFieldRecord(OWNER, savedRecord);
+    await enqueueOfflineFieldOperation(OWNER, "PATROL_REPORT", savedRecord, "UPDATE");
+    await enqueueOfflineFieldOperation(OWNER, "PATROL_REPORT", unrelated, "CREATE");
+
+    await enqueueOfflineFieldReportDeletion(OWNER, "PATROL_REPORT", savedRecord);
+
+    expect(await getPendingFieldOperationCount(OWNER, "PATROL_REPORT")).toBe(2);
+    expect(await getOfflineFieldFormDeletedServerIds(OWNER, "PATROL_REPORT"))
+      .toEqual(new Set(["patrol-server-delete"]));
+    await expect(
+      enqueueOfflineFieldOperation(OWNER, "PATROL_REPORT", savedRecord, "UPDATE"),
+    ).rejects.toThrow("deleted");
+    expect(await getOfflineFormRecord(OWNER, "PATROL_REPORT", savedRecord.localId)).toBeUndefined();
+  });
+
+  it.each([
+    ["PATROL_REPORT", "/api/v1/field/forms/patrol"],
+    ["INCIDENT_REPORT", "/api/v1/field/forms/incident"],
+    ["OFFENCE_SEIZURE", "/api/v1/field/forms/offence-seizure"],
+  ] as const)("synchronizes %s deletion through its existing endpoint", async (module, path) => {
+    const savedRecord = { ...record, module, serverId: `${module.toLowerCase()}-delete` };
+    await persistOfflineFieldRecord(OWNER, savedRecord);
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: false } });
+    await enqueueOfflineFieldReportDeletion(OWNER, module, savedRecord);
+    const paths: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/health")) return jsonResponse({ status: "healthy", database: "ok" });
+      paths.push(new URL(url).pathname);
+      expect(init?.method).toBe("DELETE");
+      return jsonResponse({ success: true, report_id: savedRecord.serverId });
+    });
+
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+    expect(await syncOfflineFieldFormQueue(OWNER, module)).toBe("synced");
+    expect(paths).toContain(`${path}/${savedRecord.serverId}`);
+    expect(await getPendingFieldOperationCount(OWNER, module)).toBe(0);
   });
 
   it("keeps per-report editor snapshots and local records isolated", async () => {

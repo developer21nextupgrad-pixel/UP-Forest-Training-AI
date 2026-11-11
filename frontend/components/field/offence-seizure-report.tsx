@@ -12,7 +12,7 @@ import {
     Trash2,
     Upload,
 } from "lucide-react";
-import { useState,useEffect,useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { toast } from "sonner";
 
 import { apiRequest, apiUrl } from "@/lib/api";
@@ -21,11 +21,15 @@ import {
     createFieldLocalId,
     enqueueOfflineEvidenceUpload,
     enqueueOfflineFieldOperation,
+    enqueueOfflineFieldReportDeletion,
     fieldCreateOperationId,
     fieldSyncableFailure,
+    getOfflineFieldFormDeletedServerIds,
+    getOfflineFieldFormRecords,
     getOfflineFormRecord,
     loadOfflineFormDraft,
     saveOfflineFormDraft,
+    syncOfflineFieldFormQueue,
     useOfflineFieldForm,
     type OfflineFieldRecord,
 } from "@/lib/offline-field-forms";
@@ -85,6 +89,17 @@ type EvidenceFile = {
     mime_type: string;
     description: string | null;
     uploaded_at: string;
+};
+
+type OffenceReportSummary = {
+    report_id: string;
+    status: string;
+    offence_date: string | null;
+    offence_type: string | null;
+    beat: string | null;
+    location: string | null;
+    updated_at: string | null;
+    local_id?: string;
 };
 
 type Props = {
@@ -200,6 +215,8 @@ export function OffenceSeizureReport({ onClose }: Props) {
     const [witnessesText, setWitnessesText] = useState("[]");
 
     const [reportId, setReportId] = useState<string | null>(null);
+    const [savedReports, setSavedReports] = useState<OffenceReportSummary[]>([]);
+    const [deletingReportId, setDeletingReportId] = useState<string | null>(null);
     const [queuedCreate, setQueuedCreate] = useState(false);
     const [offlineDraftRestored, setOfflineDraftRestored] = useState(false);
     const [hasLocalEditorDraft, setHasLocalEditorDraft] = useState(false);
@@ -541,6 +558,7 @@ export function OffenceSeizureReport({ onClose }: Props) {
                     ? "Offence & Seizure draft updated."
                     : "Offence & Seizure draft saved.",
             );
+            await loadSavedReports();
         } catch (error) {
             const message =
                 error instanceof Error
@@ -798,6 +816,7 @@ export function OffenceSeizureReport({ onClose }: Props) {
             setSeizedMaterialText("[]");
             setWitnessesText("[]");
             setConfidence(null);
+            await loadSavedReports();
         } catch (error) {
             const message =
                 error instanceof Error
@@ -810,9 +829,255 @@ export function OffenceSeizureReport({ onClose }: Props) {
         }
     };
 
+    const loadSavedReports = useCallback(async () => {
+        if (!offline.ownerId) {
+            setSavedReports([]);
+            return;
+        }
+        try {
+            const [response, localRecords, deletedIds] = await Promise.all([
+                apiRequest<{ reports: OffenceReportSummary[] }>(
+                    "/api/v1/field/forms/offence-seizure",
+                ),
+                getOfflineFieldFormRecords(offline.ownerId, "OFFENCE_SEIZURE"),
+                getOfflineFieldFormDeletedServerIds(offline.ownerId, "OFFENCE_SEIZURE"),
+            ]);
+            const serverReports = response.success ? response.data.reports ?? [] : [];
+            const localRows = localRecords.map((record) => {
+                const payloadFields = record.payload.fields;
+                const savedFields = payloadFields && typeof payloadFields === "object"
+                    ? payloadFields as Partial<OffenceSeizureFields>
+                    : {};
+                return {
+                    report_id: record.serverId ?? record.localId,
+                    local_id: record.localId,
+                    status: record.status,
+                    offence_date: savedFields.offence_date ?? null,
+                    offence_type: savedFields.offence_type ?? null,
+                    beat: savedFields.beat ?? null,
+                    location: savedFields.location ?? null,
+                    updated_at: record.updatedAt,
+                };
+            });
+            const serverIds = new Set(serverReports.map((item) => item.report_id));
+            setSavedReports([
+                ...serverReports.filter((item) => !deletedIds.has(item.report_id)),
+                ...localRows.filter((item) =>
+                    !deletedIds.has(item.report_id) && !serverIds.has(item.report_id),
+                ),
+            ]);
+        } catch (error) {
+            const [localRecords, deletedIds] = await Promise.all([
+                getOfflineFieldFormRecords(offline.ownerId, "OFFENCE_SEIZURE"),
+                getOfflineFieldFormDeletedServerIds(offline.ownerId, "OFFENCE_SEIZURE"),
+            ]);
+            setSavedReports(localRecords
+                .filter((record) => !record.serverId || !deletedIds.has(record.serverId))
+                .map((record) => {
+                    const payloadFields = record.payload.fields;
+                    const savedFields = payloadFields && typeof payloadFields === "object"
+                        ? payloadFields as Partial<OffenceSeizureFields>
+                        : {};
+                    return {
+                        report_id: record.serverId ?? record.localId,
+                        local_id: record.localId,
+                        status: record.status,
+                        offence_date: savedFields.offence_date ?? null,
+                        offence_type: savedFields.offence_type ?? null,
+                        beat: savedFields.beat ?? null,
+                        location: savedFields.location ?? null,
+                        updated_at: record.updatedAt,
+                    };
+                }));
+            if (!localRecords.length) {
+                toast.error(error instanceof Error ? error.message : "Unable to load saved Offence & Seizure reports.");
+            }
+        }
+    }, [offline.ownerId]);
+
+    useEffect(() => {
+        void loadSavedReports();
+    }, [loadSavedReports]);
+
+    useEffect(() => {
+        window.addEventListener("up-forest-offline-queue-changed", loadSavedReports);
+        return () => window.removeEventListener("up-forest-offline-queue-changed", loadSavedReports);
+    }, [loadSavedReports]);
+
+    const handleOpenSavedReport = async (summary: OffenceReportSummary) => {
+        if (!offline.ownerId) return;
+        try {
+            const records = await getOfflineFieldFormRecords(offline.ownerId, "OFFENCE_SEIZURE");
+            const local = records.find((item) =>
+                item.localId === summary.local_id ||
+                item.localId === summary.report_id ||
+                item.serverId === summary.report_id,
+            );
+            let restoredFields: Partial<OffenceSeizureFields>;
+            let selectedServerId: string | null;
+            if (local) {
+                const values = local.payload.fields;
+                restoredFields = values && typeof values === "object"
+                    ? values as Partial<OffenceSeizureFields>
+                    : {};
+                localId.current = local.localId;
+                setReportId(local.serverId);
+                selectedServerId = local.serverId;
+            } else {
+                const response = await apiRequest<Record<string, unknown>>(
+                    `/api/v1/field/forms/offence-seizure/${summary.report_id}`,
+                );
+                if (!response.success) throw new Error(response.message || "Unable to open saved report.");
+                restoredFields = response.data as Partial<OffenceSeizureFields>;
+                localId.current = createFieldLocalId();
+                setReportId(summary.report_id);
+                selectedServerId = summary.report_id;
+            }
+            const nextFields = {
+                ...emptyFields,
+                ...restoredFields,
+            };
+            setFields(nextFields);
+            setPersonsText(formatJson(nextFields.persons_involved ?? []));
+            setSeizedMaterialText(formatJson(nextFields.seized_material ?? []));
+            setWitnessesText(formatJson(nextFields.witnesses ?? []));
+            setReportText(typeof nextFields.source_text === "string" ? nextFields.source_text : "");
+            setQueuedCreate(false);
+            setHasLocalEditorDraft(true);
+            if (selectedServerId) {
+                localStorage.setItem(`offenceSeizureReportId:${offline.ownerId}`, selectedServerId);
+                await loadEvidence(selectedServerId);
+            } else {
+                localStorage.removeItem(`offenceSeizureReportId:${offline.ownerId}`);
+                setEvidenceFiles([]);
+            }
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (error) {
+            toast.error(error instanceof Error ? error.message : "Unable to open saved report.");
+        }
+    };
+
+    const handleDeleteSavedReport = async (summary: OffenceReportSummary) => {
+        if (!window.confirm(`Delete Offence & Seizure Report ${summary.report_id}? This removes it from your saved reports.`)) return;
+        if (!offline.ownerId || deletingReportId) return;
+        setDeletingReportId(summary.report_id);
+        try {
+            const records = await getOfflineFieldFormRecords(offline.ownerId, "OFFENCE_SEIZURE");
+            const local = records.find((item) =>
+                item.localId === summary.local_id ||
+                item.localId === summary.report_id ||
+                item.serverId === summary.report_id,
+            );
+            const record: OfflineFieldRecord = local ?? {
+                ownerId: offline.ownerId,
+                module: "OFFENCE_SEIZURE",
+                localId: summary.local_id ?? summary.report_id,
+                serverId: summary.report_id.startsWith("local:") ? null : summary.report_id,
+                payload: { fields: {} },
+                status: summary.status === "SUBMITTED" ? "SUBMITTED" : "DRAFT",
+                syncError: null,
+                updatedAt: new Date().toISOString(),
+            };
+            await enqueueOfflineFieldReportDeletion(offline.ownerId, "OFFENCE_SEIZURE", record);
+            setSavedReports((current) => current.filter((item) => item.report_id !== summary.report_id));
+            if (reportId === summary.report_id || summary.local_id === localId.current) {
+                setReportId(null);
+                setQueuedCreate(false);
+                setFields(emptyFields);
+                setReportText("");
+                setPersonsText("[]");
+                setSeizedMaterialText("[]");
+                setWitnessesText("[]");
+                setEvidenceFiles([]);
+                localId.current = createFieldLocalId();
+                localStorage.removeItem(`offenceSeizureReportId:${offline.ownerId}`);
+            }
+            if (navigator.onLine) {
+                const result = await syncOfflineFieldFormQueue(offline.ownerId, "OFFENCE_SEIZURE");
+                if (result === "synced") {
+                    toast.success("Offence & Seizure Report deleted.");
+                    await loadSavedReports();
+                } else if (result === "failed" || result === "auth_required") {
+                    toast.error("Report deletion is queued locally and will synchronize when possible.");
+                }
+            } else {
+                toast.success("Report deletion saved offline and will sync when you're back online.");
+            }
+        } catch (error) {
+            toast.error(error instanceof Error ? error.message : "Unable to delete Offence & Seizure Report.");
+        } finally {
+            setDeletingReportId(null);
+        }
+    };
+
     return (
         <div className="space-y-6 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
             <OfflineFieldFormControls {...offline} />
+            <section className="rounded-xl border border-gray-200 bg-gray-50 p-4">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                        <h3 className="font-semibold text-gray-900">Saved Reports</h3>
+                        <p className="text-sm text-gray-500">Open drafts or delete saved reports.</p>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => void loadSavedReports()}
+                        className="rounded-lg border border-gray-300 px-3 py-2 text-sm text-gray-700 hover:bg-white"
+                    >
+                        Refresh
+                    </button>
+                </div>
+                {savedReports.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-gray-300 px-4 py-6 text-center text-sm text-gray-500">
+                        No saved Offence &amp; Seizure reports yet.
+                    </p>
+                ) : (
+                    <div className="space-y-2">
+                        {savedReports.map((report) => (
+                            <article
+                                key={report.report_id}
+                                className="flex flex-col gap-3 rounded-lg border border-gray-200 bg-white p-3 sm:flex-row sm:items-center sm:justify-between"
+                            >
+                                <div className="min-w-0">
+                                    <p className="font-medium text-gray-900">
+                                        {report.offence_type || "Offence & Seizure Report"}
+                                    </p>
+                                    <p className="mt-1 text-xs text-gray-500">
+                                        {report.offence_date || "Date unavailable"}
+                                        {report.beat ? ` • ${report.beat}` : ""}
+                                        {report.location ? ` • ${report.location}` : ""}
+                                    </p>
+                                    <p className="mt-1 text-xs text-gray-500">
+                                        {report.status} · ID: {report.report_id}
+                                    </p>
+                                </div>
+                                <div className="flex shrink-0 gap-2">
+                                    {report.status !== "SUBMITTED" && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleOpenSavedReport(report)}
+                                            className="rounded-lg border border-green-700 px-3 py-2 text-sm font-medium text-green-800 hover:bg-green-50"
+                                        >
+                                            Open / Edit
+                                        </button>
+                                    )}
+                                    {report.status !== "SUBMITTED" && (
+                                        <button
+                                            type="button"
+                                            onClick={() => void handleDeleteSavedReport(report)}
+                                            disabled={deletingReportId !== null}
+                                            className="inline-flex items-center gap-2 rounded-lg border border-red-300 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                        >
+                                            <Trash2 className="h-4 w-4" />
+                                            {deletingReportId === report.report_id ? "Deleting..." : "Delete"}
+                                        </button>
+                                    )}
+                                </div>
+                            </article>
+                        ))}
+                    </div>
+                )}
+            </section>
             {/* Header */}
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>

@@ -20,11 +20,34 @@ def _offline() -> bool:
     return bool(op.get_context().as_sql)
 
 
-def _type_matches(expected: sa.types.TypeEngine, actual: sa.types.TypeEngine) -> bool:
+def _type_matches(
+    expected: sa.types.TypeEngine,
+    actual: sa.types.TypeEngine,
+) -> bool:
     dialect = _bind().dialect
-    expected_sql = expected.dialect_impl(dialect).compile(dialect=dialect)
-    actual_sql = actual.dialect_impl(dialect).compile(dialect=dialect)
-    return expected_sql == actual_sql
+
+    expected_sql = " ".join(
+        expected.dialect_impl(dialect).compile(dialect=dialect).upper().split()
+    )
+    actual_sql = " ".join(
+        actual.dialect_impl(dialect).compile(dialect=dialect).upper().split()
+    )
+
+    
+    if expected_sql == actual_sql:
+        return True
+
+    # PostgreSQL FLOAT without precision is equivalent to DOUBLE PRECISION.
+    if dialect.name == "postgresql":
+        equivalent_float_types = {
+            "FLOAT",
+            "FLOAT(53)",
+            "DOUBLE PRECISION",
+        }
+        if expected_sql in equivalent_float_types and actual_sql in equivalent_float_types:
+            return True
+
+    return False
 
 
 def _default_matches(

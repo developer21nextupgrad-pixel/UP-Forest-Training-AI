@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   enqueueDiaryOperation,
+  enqueueDiaryDeletion,
   getOfflineDiaries,
   getPendingDiaryOperationCount,
   loadDiaryFormDraft,
@@ -101,6 +102,38 @@ describe("Daily Diary offline storage and synchronization", () => {
 
     expect((await getOfflineDiaries(OWNER)).map((entry) => entry.localId)).toEqual([diary.localId]);
     expect((await getOfflineDiaries(OTHER_OWNER)).map((entry) => entry.localId)).toEqual(["other-diary"]);
+  });
+
+  it("cancels a local-only diary create when the user deletes it offline", async () => {
+    setOnline(false);
+    await enqueueDiaryOperation(OWNER, diary, "CREATE");
+    await enqueueDiaryDeletion(OWNER, diary);
+
+    expect(await getPendingDiaryOperationCount(OWNER)).toBe(0);
+    expect(await getOfflineDiaries(OWNER)).toEqual([]);
+    await expect(enqueueDiaryOperation(OWNER, diary, "CREATE")).rejects.toThrow("deleted");
+  });
+
+  it("queues and synchronizes deletion of an existing server diary", async () => {
+    const savedDiary = { ...diary, serverId: "server-diary-delete" };
+    setOnline(false);
+    await saveOfflineDiary(savedDiary);
+    await enqueueDiaryDeletion(OWNER, savedDiary);
+    expect(await getPendingDiaryOperationCount(OWNER)).toBe(1);
+
+    const paths: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/health")) return response({ status: "healthy", database: "ok" });
+      paths.push(new URL(url).pathname);
+      expect(init?.method).toBe("DELETE");
+      return response({ success: true, diary_id: savedDiary.serverId });
+    });
+    setOnline(true);
+    expect(await syncDiaryQueue(OWNER)).toBe("synced");
+    expect(paths).toContain(`/api/v1/field/forms/daily-diary/${savedDiary.serverId}`);
+    expect(await getPendingDiaryOperationCount(OWNER)).toBe(0);
+    expect(await getOfflineDiaries(OWNER)).toEqual([]);
   });
 
   it("syncs automatically through the queue after connectivity returns", async () => {

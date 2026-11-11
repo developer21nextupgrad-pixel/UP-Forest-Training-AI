@@ -584,6 +584,19 @@ export default function FieldOfficerPage() {
       {/* Patrol Drafts */}
       <PatrolDrafts
         refreshKey={patrolDraftRefreshKey}
+        onDeleteReport={(report) => {
+          if (
+            selectedDraft?.report_id === report.report_id ||
+            selectedDraft?.local_record_id === report.local_record_id
+          ) {
+            setSelectedDraft(null);
+            setStartBlankReport(false);
+            setShowPatrolForm(false);
+          }
+          if (selectedSubmittedReport?.report_id === report.report_id) {
+            setSelectedSubmittedReport(null);
+          }
+        }}
         onOpenDraft={(draft) => {
           setSelectedDraft(draft);
           setStartBlankReport(false);

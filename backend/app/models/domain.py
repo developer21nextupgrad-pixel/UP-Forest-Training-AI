@@ -712,6 +712,7 @@ __all__ = [
     "Quiz", "Question", "QuizOption", "QuizAttempt", "QuizAnswer", "QuizGenerationJob",
     "WeakTopic", "ReviewSchedule", "AuditLog", "RefreshTokenSession", "PasswordResetToken",
     "FieldPatrolReport", "IncidentReport", "OffenceSeizureReport",
+    "FieldReportDeletionTombstone",
     "WhatsAppOfficerLink", "WhatsAppInboundMessage",
 ]
 
@@ -1365,6 +1366,38 @@ class Evidence(Base):
         server_default=func.now(),
         nullable=False,
     )    
+
+
+class FieldReportDeletionTombstone(Base):
+    __tablename__ = "field_report_deletion_tombstones"
+    __table_args__ = (
+        UniqueConstraint(
+            "officer_id",
+            "report_type",
+            "client_operation_id",
+            name="uq_field_report_deletion_operation",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    officer_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    report_type: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    report_id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    client_operation_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
 
 class DailyDiary(Base):
     """Daily diary entry created by a Field Officer."""
